@@ -4,6 +4,7 @@ services:
     environment:
       EVIDENCE_PASSWORD: ${EVIDENCE_PASSWORD:?set EVIDENCE_PASSWORD (12+ chars)}
       EVIDENCE_DB_PATH: /data/evidence.db
+      DATABASE_URL: ${DATABASE_URL:-}  # set to use Postgres instead of SQLite
     volumes:
       - ledger:/data
     ports:

@@ -9,12 +9,13 @@ import hmac
 import os
 import re
 import secrets
-import sqlite3
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
+
+from backend.store import DUPLICATE, Store
 
 app = FastAPI(title="Mnemosyne", version="0.2.0")
 security = HTTPBasic()
@@ -30,10 +31,6 @@ ROLES = {
 PBKDF2_ROUNDS = 200_000
 
 
-def db_path() -> str:
-    return os.environ.get("EVIDENCE_DB_PATH", "evidence.db")
-
-
 def valid_password(pw: str) -> bool:
     return len(pw) >= 12 and all(32 <= ord(c) < 127 for c in pw)
 
@@ -45,24 +42,8 @@ def admin_password() -> str:
     return pw
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path(), isolation_level=None)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS ledger ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, filename TEXT NOT NULL, "
-        "sha256 TEXT NOT NULL, actor TEXT NOT NULL, created_at TEXT NOT NULL, "
-        "prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS users ("
-        "username TEXT PRIMARY KEY, role TEXT NOT NULL, salt TEXT NOT NULL, pw_hash TEXT NOT NULL)"
-    )
-    for op in ("UPDATE", "DELETE"):
-        conn.execute(
-            f"CREATE TRIGGER IF NOT EXISTS ledger_no_{op.lower()} BEFORE {op} ON ledger "
-            "BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END"
-        )
-    return conn
+def connect() -> Store:
+    return Store()
 
 
 def entry_hash(prev: str, case_id: str, filename: str, sha: str, actor: str, ts: str) -> str:
@@ -88,7 +69,7 @@ def authenticate(creds: HTTPBasicCredentials = Depends(security)) -> User:
     conn = connect()
     try:
         row = conn.execute(
-            "SELECT role, salt, pw_hash FROM users WHERE username = ?", (creds.username,)
+            "SELECT role, salt, pw_hash FROM {users} WHERE username = ?", (creds.username,)
         ).fetchone()
     finally:
         conn.close()
@@ -116,14 +97,14 @@ async def digest(file: UploadFile) -> str:
 
 def clean_name(file: UploadFile) -> str:
     name = os.path.basename(file.filename or "")
-    if not name:
+    if not name or "\0" in name:
         raise HTTPException(400, "Filename required")
     return name
 
 
 def clean_case(case_id: str) -> str:
     case_id = case_id.strip()
-    if not case_id or len(case_id) > 128:
+    if not case_id or len(case_id) > 128 or "\0" in case_id:
         raise HTTPException(400, "case_id must be 1-128 characters")
     return case_id
 
@@ -158,10 +139,10 @@ def create_user(body: NewUser, _: User = Depends(require("manage"))):
     conn = connect()
     try:
         conn.execute(
-            "INSERT INTO users VALUES (?, ?, ?, ?)",
+            "INSERT INTO {users} VALUES (?, ?, ?, ?)",
             (body.username, body.role, salt.hex(), hash_pw(body.password, salt)),
         )
-    except sqlite3.IntegrityError:
+    except DUPLICATE:
         raise HTTPException(409, "User exists")
     finally:
         conn.close()
@@ -179,17 +160,17 @@ async def add_evidence(
     ts = datetime.now(timezone.utc).isoformat()
     conn = connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        last = conn.execute("SELECT entry_hash FROM ledger ORDER BY id DESC LIMIT 1").fetchone()
+        conn.begin_append()
+        last = conn.execute("SELECT entry_hash FROM {ledger} ORDER BY id DESC LIMIT 1").fetchone()
         prev = last[0] if last else GENESIS
         eh = entry_hash(prev, case_id, name, sha, user.username, ts)
-        cur = conn.execute(
-            "INSERT INTO ledger (case_id, filename, sha256, actor, created_at, prev_hash, entry_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        new_id = conn.execute(
+            "INSERT INTO {ledger} (case_id, filename, sha256, actor, created_at, prev_hash, entry_hash) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
             (case_id, name, sha, user.username, ts, prev, eh),
-        )
+        ).fetchone()[0]
         conn.execute("COMMIT")
-        return {"id": cur.lastrowid, "case_id": case_id, "filename": name, "sha256": sha,
+        return {"id": new_id, "case_id": case_id, "filename": name, "sha256": sha,
                 "actor": user.username, "created_at": ts, "entry_hash": eh}
     finally:
         conn.close()
@@ -201,10 +182,10 @@ def list_evidence(case_id: str | None = None, _: User = Depends(require("read"))
     try:
         if case_id:
             rows = conn.execute(
-                f"SELECT {COLS} FROM ledger WHERE case_id = ? ORDER BY id DESC", (case_id,)
+                f"SELECT {COLS} FROM {{ledger}} WHERE case_id = ? ORDER BY id DESC", (case_id,)
             ).fetchall()
         else:
-            rows = conn.execute(f"SELECT {COLS} FROM ledger ORDER BY id DESC").fetchall()
+            rows = conn.execute(f"SELECT {COLS} FROM {{ledger}} ORDER BY id DESC").fetchall()
     finally:
         conn.close()
     return [row_dict(r) for r in rows]
@@ -214,7 +195,7 @@ def latest(filename: str, case_id: str):
     conn = connect()
     try:
         return conn.execute(
-            "SELECT sha256, created_at FROM ledger WHERE filename = ? AND case_id = ? "
+            "SELECT sha256, created_at FROM {ledger} WHERE filename = ? AND case_id = ? "
             "ORDER BY id DESC LIMIT 1",
             (filename, case_id),
         ).fetchone()
@@ -251,7 +232,7 @@ def verify_hash(case_id: str, filename: str, sha256: str, _: User = Depends(requ
 def all_rows():
     conn = connect()
     try:
-        return conn.execute(f"SELECT {COLS} FROM ledger ORDER BY id ASC").fetchall()
+        return conn.execute(f"SELECT {COLS} FROM {{ledger}} ORDER BY id ASC").fetchall()
     finally:
         conn.close()
 
